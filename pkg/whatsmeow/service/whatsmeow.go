@@ -21,7 +21,6 @@ import (
 	"golang.org/x/image/webp"
 	"google.golang.org/protobuf/proto"
 
-	_ "github.com/lib/pq"
 	"github.com/patrickmn/go-cache"
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
@@ -302,24 +301,19 @@ func (w whatsmeowService) ForceUpdateJid(instanceId string, number string) error
 	return nil
 }
 
-// sharedContainer is the single whatsmeow store used by every instance.
-// Creating a container per StartClient opened a new, unbounded *sql.DB pool on
-// every (re)connection that was never closed, eventually exhausting Postgres
-// max_connections ("too many clients already").
+// Shared by every StartClient: a container per call opens a pool that is never
+// closed. Only success is memoized, so a failed creation is retried next call.
 var (
-	sharedContainerMu sync.Mutex
-	sharedContainer   *sqlstore.Container
+	sharedAuthContainer   *sqlstore.Container
+	sharedAuthContainerMu sync.Mutex
 )
 
-// getSharedContainer returns the process-wide container, creating it on first use.
-// With Postgres it reuses authDB, whose pool is already bounded in initPostgresAuthDB.
-// A failed creation is not cached, so the next StartClient retries.
-func (w whatsmeowService) getSharedContainer() (*sqlstore.Container, error) {
-	sharedContainerMu.Lock()
-	defer sharedContainerMu.Unlock()
+func (w whatsmeowService) getAuthContainer() (*sqlstore.Container, error) {
+	sharedAuthContainerMu.Lock()
+	defer sharedAuthContainerMu.Unlock()
 
-	if sharedContainer != nil {
-		return sharedContainer, nil
+	if sharedAuthContainer != nil {
+		return sharedAuthContainer, nil
 	}
 
 	var dbLog waLog.Logger
@@ -327,27 +321,42 @@ func (w whatsmeowService) getSharedContainer() (*sqlstore.Container, error) {
 		dbLog = waLog.Stdout("Database", w.config.WaDebug, true)
 	}
 
-	ctx := context.Background()
 	var container *sqlstore.Container
-	var err error
+	var ownDB *sql.DB
 
-	switch {
-	case w.config.PostgresAuthDB != "" && w.authDB != nil:
-		container = sqlstore.NewWithDB(w.authDB, "postgres", dbLog)
-		if err = container.Upgrade(ctx); err != nil {
-			return nil, fmt.Errorf("failed to upgrade database: %w", err)
+	if w.config.PostgresAuthDB != "" {
+		// Reuse the pool main.go opened and capped; a second pool on the same
+		// DSN would raise the connection ceiling.
+		if w.authDB == nil {
+			return nil, fmt.Errorf("POSTGRES_AUTH_DB is set but the auth database pool was not initialized")
 		}
-	case w.config.PostgresAuthDB != "":
-		container, err = sqlstore.New(ctx, "postgres", w.config.PostgresAuthDB, dbLog)
-	default:
+		container = sqlstore.NewWithDB(w.authDB, "postgres", dbLog)
+	} else {
 		dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-		container, err = sqlstore.New(ctx, "sqlite", dsn, dbLog)
-	}
-	if err != nil {
-		return nil, err
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open auth database: %w", err)
+		}
+		// Process-wide cap shared by all instances. Fix the DSN before raising it:
+		// modernc ignores _journal_mode and _busy_timeout, so WAL is never enabled.
+		db.SetMaxOpenConns(1)
+		ownDB = db
+		container = sqlstore.NewWithDB(db, "sqlite", dbLog)
 	}
 
-	sharedContainer = container
+	// Upgrade runs under the mutex: without a deadline, a server that accepts TCP
+	// but never answers would stall every StartClient behind it.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := container.Upgrade(ctx); err != nil {
+		// Close only what this call opened; the Postgres pool belongs to main.
+		if ownDB != nil {
+			_ = ownDB.Close()
+		}
+		return nil, fmt.Errorf("failed to upgrade auth database: %w", err)
+	}
+
+	sharedAuthContainer = container
 	return container, nil
 }
 
@@ -364,9 +373,9 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		}
 	}
 
-	container, err := w.getSharedContainer()
+	container, err := w.getAuthContainer()
 	if err != nil {
-		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to create container: %v", cd.Instance.Id, err)
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to get auth container: %v", cd.Instance.Id, err)
 		return
 	}
 

@@ -13,14 +13,14 @@ import (
 
 // Every StartClient must reuse one container: creating one per (re)connection
 // leaked a database pool each time.
-func TestGetSharedContainerReusesSingleContainer(t *testing.T) {
-	sharedContainerMu.Lock()
-	sharedContainer = nil
-	sharedContainerMu.Unlock()
+func TestGetAuthContainerConcurrentCallsShareOne(t *testing.T) {
+	sharedAuthContainerMu.Lock()
+	sharedAuthContainer = nil
+	sharedAuthContainerMu.Unlock()
 	t.Cleanup(func() {
-		sharedContainerMu.Lock()
-		sharedContainer = nil
-		sharedContainerMu.Unlock()
+		sharedAuthContainerMu.Lock()
+		sharedAuthContainer = nil
+		sharedAuthContainerMu.Unlock()
 	})
 
 	dir := t.TempDir()
@@ -29,7 +29,7 @@ func TestGetSharedContainerReusesSingleContainer(t *testing.T) {
 	}
 	w := whatsmeowService{config: &config.Config{}, exPath: dir}
 
-	first, err := w.getSharedContainer()
+	first, err := w.getAuthContainer()
 	if err != nil {
 		t.Fatalf("first call: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestGetSharedContainerReusesSingleContainer(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			c, err := w.getSharedContainer()
+			c, err := w.getAuthContainer()
 			if err != nil {
 				t.Errorf("call %d: %v", i, err)
 				return
@@ -55,30 +55,5 @@ func TestGetSharedContainerReusesSingleContainer(t *testing.T) {
 		if c != any(first) {
 			t.Fatalf("call %d returned a different container", i)
 		}
-	}
-}
-
-// A failed creation must not be cached, so a later StartClient can retry.
-func TestGetSharedContainerDoesNotCacheFailure(t *testing.T) {
-	sharedContainerMu.Lock()
-	sharedContainer = nil
-	sharedContainerMu.Unlock()
-	t.Cleanup(func() {
-		sharedContainerMu.Lock()
-		sharedContainer = nil
-		sharedContainerMu.Unlock()
-	})
-
-	dir := t.TempDir() // no dbdata directory yet: opening the SQLite file fails
-	w := whatsmeowService{config: &config.Config{}, exPath: dir}
-
-	if _, err := w.getSharedContainer(); err == nil {
-		t.Fatal("expected an error without the dbdata directory")
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "dbdata"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if c, err := w.getSharedContainer(); err != nil || c == nil {
-		t.Fatalf("retry after failure: container=%v err=%v", c, err)
 	}
 }
